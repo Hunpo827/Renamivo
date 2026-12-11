@@ -34,6 +34,7 @@ list below updates as you type. Rules run top to bottom and can be dragged into 
   brackets.
 - **Replace** — with regex support and `\1` / `$1` backreferences.
 - **Convert** — case, full/half width, whitespace cleanup, accents, and forcing an extension.
+- **Condition** — run the rules inside only when the name matches (contains / doesn't contain / regex / starts / ends / extension). Blocks can be nested, and a saved group can be dropped straight into one.
 
 By default only the name part is touched, so your `JPG` stays `JPG`. Switch the scope to change the
 extension itself.

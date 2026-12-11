@@ -161,6 +161,30 @@ _EN: dict[str, str] = {
     "载入失败": "Load failed",
     "导入预设": "Import preset",
 
+    # ---- 条件判断
+    "如果": "If",
+    "条件": "Condition",
+    "条件判断": "Condition",
+    "把保存过的规则组整个插进这个条件里": "Insert a saved rule group into this condition",
+    "满足条件时才执行里面的规则": "Only run the rules inside when this matches",
+    "包含": "contains",
+    "不包含": "does not contain",
+    "匹配正则": "matches regex",
+    "开头是": "starts with",
+    "结尾是": "ends with",
+    "扩展名是": "extension is",
+    "文件名（去扩展名）": "name without extension",
+    "要匹配的内容，比如 副本": "Text to match, e.g. copy",
+    "结束判断": "End condition",
+    "只在条件成立时执行的规则": "Rules that run only when the condition matches",
+    "如果{scope}{cond}「{val}」，执行里面的 {n} 条规则":
+        "{scope}: if it {cond} “{val}” → run the {n} rule(s) inside",
+    "如果{scope}{cond}「(未填条件)」，里面的 {n} 条规则不会执行":
+        "{scope}: condition not set → the {n} rule(s) inside never run",
+    "如果扩展名是「{val}」，执行里面的 {n} 条规则":
+        "Extension is “{val}” → run the {n} rule(s) inside",
+    "如果扩展名是「(未填条件)」，里面的 {n} 条规则不会执行":
+        "Extension condition not set → the {n} rule(s) inside never run",
     # ---- 规则类型
     "添加": "Add",
     "删除": "Delete",

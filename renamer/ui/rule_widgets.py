@@ -1,8 +1,14 @@
-"""规则卡片与规则面板（支持拖动排序、中英双语）。"""
+"""规则卡片与规则面板。
+
+条件块（如果 / 结束）不是一种「规则」，而是把一组规则包起来的容器：
+面板内部维护一棵树，渲染时拍平成「如果卡片、里面的规则、结束卡片」三段落，
+这样拖动、插入、删除都只需要改树。
+"""
 
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import QMimeData, QPoint, QSize, Qt, Signal
@@ -16,21 +22,25 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog,
 
 from ..core import naming as N
 from ..core.config import PRESET_DIR
-from ..core.rules import (CASE_LABELS, POSITION_LABELS, RULE_LABELS, SCOPE_LABELS,
+from ..core.rules import (CASE_LABELS, COND_SCOPE_LABELS, CONDITION_LABELS,
+                          POSITION_LABELS, RULE_LABELS, SCOPE_LABELS,
                           WIDTH_LABELS, Rule)
 from ..i18n import tr
 from .icons import icon
 
 MIME_RULE = "application/x-batch-renamer-rule"
+INDENT = 20
 
 TYPE_COLORS = {
     "add": "#0b57d0",
     "delete": "#cf222e",
     "replace": "#8250df",
     "convert": "#1a7f37",
+    "if": "#a35b00",
 }
 
 
+# --------------------------------------------------------------------- 卡片
 class RuleCard(QFrame):
     changed = Signal()
     move_up = Signal(object)
@@ -45,8 +55,14 @@ class RuleCard(QFrame):
         self.rule = rule
         self._press: QPoint | None = None
         self.setObjectName("ruleCard")
+        if rule.type == "if":
+            self.setObjectName("condCard")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         self._build()
+
+    @property
+    def is_cond(self) -> bool:
+        return self.rule.type == "if"
 
     # ---------------------------------------------------------- 骨架
     def _build(self) -> None:
@@ -194,6 +210,30 @@ class RuleCard(QFrame):
         lb.setObjectName("hint")
         return lb
 
+    # ---------------------------------------------------------- 如果（条件）
+    def _build_if(self) -> None:
+        r0 = self._row()
+        self.cb_scope = self._combo(
+            [(COND_SCOPE_LABELS[k], k) for k in ("full", "stem", "ext")], "scope", 120)
+        r0.addWidget(self._label(tr("范围")))
+        r0.addWidget(self.cb_scope)
+        self.cb_mode = self._combo(
+            [(CONDITION_LABELS[k], k) for k in
+             ("contains", "not_contains", "regex", "starts", "ends", "ext_is")],
+            "mode", 110)
+        r0.addWidget(self.cb_mode)
+        self.ed_value = self._edit("value", "要匹配的内容，比如 副本")
+        r0.addWidget(self.ed_value, 1)
+        r0.addWidget(self._check("ignore_case", "忽略大小写"))
+        self.grid.addLayout(r0, 0, 0, 1, 2)
+        self.cb_mode.currentIndexChanged.connect(self._sync_cond_scope)
+        self._sync_cond_scope()
+
+    def _sync_cond_scope(self) -> None:
+        # 「扩展名是」不需要范围下拉
+        ext_mode = self.rule.params.get("mode") == "ext_is"
+        self.cb_scope.setEnabled(not ext_mode)
+
     # ---------------------------------------------------------- 添加
     def _build_add(self) -> None:
         r0 = self._row()
@@ -225,7 +265,6 @@ class RuleCard(QFrame):
         r1.addStretch(1)
         self.grid.addLayout(r1, 1, 0, 1, 2)
 
-        # 占位符按钮单独一行，窄窗口下也不会把卡片撑宽
         r2 = self._row()
         r2.addWidget(self._hint("可用占位符："))
         for token, tip in (("{n}", "序号"), ("{date}", "时间"), ("{name}", "当前主名"),
@@ -366,57 +405,98 @@ class RuleCard(QFrame):
         self.grid.addLayout(r1, 1, 0, 1, 2)
 
 
-class _DropArea(QWidget):
-    """卡片容器：接收拖动，画一条插入指示线。"""
+# --------------------------------------------------------------------- 结束卡片
+class CondEndCard(QFrame):
+    """条件块的收尾卡片：上面一行是「添加规则」和「规则组」，下面是结束线。"""
 
-    def __init__(self, panel: "RulePanel"):
-        super().__init__()
-        self.panel = panel
-        self.setAcceptDrops(True)
+    add_requested = Signal(object)
+    group_requested = Signal(object)
+    drag_requested = Signal(object)
 
-    def dragEnterEvent(self, event):
-        if event.mimeData().hasFormat(MIME_RULE) and self.panel.drag_card is not None:
-            event.setDropAction(Qt.MoveAction)
-            event.accept()
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("condEnd")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(2, 2, 6, 2)
+        lay.setSpacing(6)
 
-    def dragMoveEvent(self, event):
-        if not event.mimeData().hasFormat(MIME_RULE) or self.panel.drag_card is None:
-            return
-        pos = event.position().toPoint()
-        self.panel.show_drop_indicator(pos.y())
-        # 拖到上下边缘时自动滚动
-        sb = self.panel.scroll.verticalScrollBar()
-        if pos.y() < 28:
-            sb.setValue(sb.value() - 14)
-        elif pos.y() > self.height() - 28:
-            sb.setValue(sb.value() + 14)
-        event.setDropAction(Qt.MoveAction)
-        event.accept()
+        self.btn_add = QToolButton()
+        self.btn_add.setText(tr("添加规则"))
+        self.btn_add.setIcon(icon("plus"))
+        self.btn_add.setIconSize(QSize(13, 13))
+        self.btn_add.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.btn_add.setObjectName("addInline")
+        self.btn_add.setToolTip(tr("只在条件成立时执行的规则"))
+        self.btn_add.clicked.connect(lambda: self.add_requested.emit(self))
+        lay.addWidget(self.btn_add)
 
-    def dragLeaveEvent(self, event):
-        self.panel.hide_drop_indicator()
+        self.btn_group = QToolButton()
+        self.btn_group.setText(tr("规则组"))
+        self.btn_group.setObjectName("addInline")
+        self.btn_group.setToolTip(tr("把保存过的规则组整个插进这个条件里"))
+        self.btn_group.clicked.connect(lambda: self.group_requested.emit(self))
+        lay.addWidget(self.btn_group)
 
-    def dropEvent(self, event):
-        card = self.panel.drag_card
-        if card is None or not event.mimeData().hasFormat(MIME_RULE):
-            return
-        idx = self.panel.drop_index(event.position().y())
-        self.panel.hide_drop_indicator()
-        self.panel.reorder(card, idx)
-        event.setDropAction(Qt.MoveAction)
-        event.accept()
+        lay.addStretch(1)
+        lb = QLabel(tr("结束判断"))
+        lb.setObjectName("condEndLabel")
+        lay.addWidget(lb)
+
+    def mousePressEvent(self, event):
+        event.ignore()
 
 
+# --------------------------------------------------------------------- 树结构
+@dataclass
+class Node:
+    card: RuleCard
+    children: list["Node"] | None = None
+
+    @property
+    def is_cond(self) -> bool:
+        return self.children is not None
+
+
+class _Row(QWidget):
+    """给卡片套一层，负责缩进和左侧竖线。"""
+
+    def __init__(self, inner: QWidget, depth: int, parent=None):
+        super().__init__(parent)
+        self.inner = inner
+        self.depth = depth
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(depth * INDENT, 0, 0, 0)
+        lay.setSpacing(0)
+        if depth > 0:
+            line = QFrame()
+            line.setObjectName("condLine")
+            line.setFixedWidth(2)
+            lay.addWidget(line)
+            lay.addSpacing(8)
+        lay.addWidget(inner)
+
+
+class _EndRow(_Row):
+    def __init__(self, inner: CondEndCard, depth: int, owner: Node, parent=None):
+        super().__init__(inner, depth, parent)
+        self.owner = owner
+
+
+# --------------------------------------------------------------------- 面板
 class RulePanel(QWidget):
     rules_changed = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.cards: list[RuleCard] = []
-        self.drag_card: RuleCard | None = None
+        self.root: list[Node] = []
+        self.rows: list[_Row] = []
+        self.drag_node: Node | None = None
+        self._drag_rows: set[int] = set()
         self._last_group = ""
         self._build()
+        self._render()
 
+    # ---------------------------------------------------------- 界面骨架
     def _build(self) -> None:
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -443,11 +523,7 @@ class RulePanel(QWidget):
         self.btn_add.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.btn_add.setPopupMode(QToolButton.InstantPopup)
         self.btn_add.setObjectName("primaryBtn")
-        menu = QMenu(self.btn_add)
-        for t in ("add", "delete", "replace", "convert"):
-            act = menu.addAction(tr(RULE_LABELS[t]))
-            act.triggered.connect(lambda _=False, k=t: self.add_rule(k))
-        self.btn_add.setMenu(menu)
+        self.btn_add.setMenu(self._build_add_menu(self._append_root))
         h.addWidget(self.btn_add)
 
         btn_clear = QPushButton(tr("清空"))
@@ -484,84 +560,221 @@ class RulePanel(QWidget):
         self.scroll.setWidget(self.holder)
         outer.addWidget(self.scroll, 1)
 
-        self.empty = QLabel(tr("还没有规则。\n点右上角「添加规则」，"
-                               "比如「添加 → 文件名开头 → IMG_{n}」。"))
+        self.empty = QLabel(tr("还没有规则。\n点右上角「添加规则」，比如「添加 → 文件名开头 → IMG_{n}」。"))
         self.empty.setObjectName("emptyHint")
         self.empty.setAlignment(Qt.AlignCenter)
         self.vbox.insertWidget(0, self.empty)
 
-        # 拖动插入指示线（绝对定位的浮层，不进布局，避免位置抖动）
         self.indicator = QFrame(self.holder)
         self.indicator.setObjectName("dropLine")
         self.indicator.setFixedHeight(3)
         self.indicator.hide()
 
-    # ---------------------------------------------------------- 规则增删
-    def add_rule(self, rule_type: str) -> None:
-        self._add_card(RuleCard(Rule(type=rule_type)))
+    def _build_add_menu(self, handler) -> QMenu:
+        menu = QMenu(self)
+        for t in ("add", "delete", "replace", "convert"):
+            act = menu.addAction(tr(RULE_LABELS[t]))
+            act.triggered.connect(lambda _=False, k=t: handler(k))
+        menu.addSeparator()
+        act = menu.addAction(tr("条件判断"))
+        act.setToolTip(tr("满足条件时才执行里面的规则"))
+        act.triggered.connect(lambda _=False: handler("if"))
+        return menu
+
+    # ---------------------------------------------------------- 渲染
+    def _render(self) -> None:
+        old = self.rows
+        self.rows = []
+        self._render_into(self.root, 0)
+        for row in old:
+            row.setParent(None)
+            row.deleteLater()
+        self._sync_empty()
+
+    def _render_into(self, nodes: list[Node], depth: int) -> None:
+        for node in nodes:
+            row = _Row(node.card, depth)
+            self._insert_row(row)
+            if node.is_cond:
+                self._render_into(node.children, depth + 1)
+                end_row = _EndRow(CondEndCard(), depth, node)
+                end_row.inner.add_requested.connect(self._add_into_block)
+                end_row.inner.group_requested.connect(self._add_group_to_block)
+                self._insert_row(end_row)
+
+    def _insert_row(self, row: _Row) -> None:
+        card = row.inner
+        if isinstance(card, RuleCard):
+            card.changed.connect(self._on_card_changed)
+            card.deleted.connect(self._on_card_deleted)
+            card.move_up.connect(lambda c: self._move(c, -1))
+            card.move_down.connect(lambda c: self._move(c, 1))
+            card.drag_requested.connect(self.start_drag)
+        self.rows.append(row)
+        self.vbox.insertWidget(self.vbox.count() - 1, row)
+
+    def _on_card_changed(self) -> None:
+        self.rules_changed.emit()
+
+    def _on_card_deleted(self, card: RuleCard) -> None:
+        node = self._node_of(card)
+        if node is not None:
+            self._remove_node(node)
+
+    def _sync_empty(self) -> None:
+        self.empty.setVisible(not self.root)
+        self.lb_hint.setVisible(bool(self.root))
+
+    # ---------------------------------------------------------- 树操作
+    def _find(self, target: Node, nodes=None, parent=None):
+        nodes = self.root if nodes is None else nodes
+        for n in nodes:
+            if n is target:
+                return nodes
+            if n.is_cond:
+                got = self._find(target, n.children)
+                if got is not None:
+                    return got
+        return None
+
+    def _node_of(self, card: RuleCard) -> Node | None:
+        def walk(nodes):
+            for n in nodes:
+                if n.card is card:
+                    return n
+                if n.is_cond:
+                    got = walk(n.children)
+                    if got:
+                        return got
+            return None
+        return walk(self.root)
+
+    def _append_root(self, rule_type: str) -> None:
+        self._add(rule_type, self.root)
+
+    def _add(self, rule_type: str, parent_list: list[Node], index: int | None = None) -> None:
+        node = Node(RuleCard(Rule(type=rule_type)),
+                    [] if rule_type == "if" else None)
+        if index is None or index > len(parent_list):
+            parent_list.append(node)
+        else:
+            parent_list.insert(index, node)
+        self._render()
         self.rules_changed.emit()
         self.scroll.verticalScrollBar().setValue(
             self.scroll.verticalScrollBar().maximum())
 
-    def _add_card(self, card: RuleCard) -> None:
-        card.changed.connect(self.rules_changed)
-        card.deleted.connect(self._remove_card)
-        card.move_up.connect(lambda c: self._move(c, -1))
-        card.move_down.connect(lambda c: self._move(c, 1))
-        card.drag_requested.connect(self.start_drag)
-        self.cards.append(card)
-        self.vbox.insertWidget(len(self.cards) - 1, card)
-        self._sync_empty()
+    def _node_from_rule(self, rule: Rule) -> Node:
+        node = Node(RuleCard(rule), [] if rule.type == "if" else None)
+        if rule.type == "if":
+            node.children = [self._node_from_rule(c) for c in rule.children]
+        return node
 
-    def _remove_card(self, card: RuleCard) -> None:
-        if card in self.cards:
-            self.cards.remove(card)
-            self.vbox.removeWidget(card)
-            card.setParent(None)
-            card.deleteLater()
-            self._sync_empty()
-            self.rules_changed.emit()
-
-    def _move(self, card: RuleCard, delta: int) -> None:
-        i = self.cards.index(card)
-        j = i + delta
-        if not (0 <= j < len(self.cards)):
+    def _add_group_into(self, parent_list: list, path: Path) -> None:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            rules = [Rule.from_dict(d) for d in data]
+        except Exception as exc:
+            QMessageBox.warning(self, tr("载入失败"), f"{path.name}: {exc}")
             return
-        self.cards[i], self.cards[j] = self.cards[j], self.cards[i]
-        self._relayout()
+        if not rules:
+            return
+        parent_list.extend(self._node_from_rule(r) for r in rules)
+        self._render()
         self.rules_changed.emit()
 
-    def _relayout(self) -> None:
-        for c in self.cards:
-            self.vbox.removeWidget(c)
-        for i, c in enumerate(self.cards):
-            self.vbox.insertWidget(i, c)
+    def _add_group_to_block(self, end_card: CondEndCard) -> None:
+        node = next((r.owner for r in self.rows
+                     if isinstance(r, _EndRow) and r.inner is end_card), None)
+        if node is None:
+            return
+        menu = QMenu(self)
+        files = self._preset_files()
+        if not files:
+            a = menu.addAction(tr("（还没有保存过规则组）"))
+            a.setEnabled(False)
+        for f in files:
+            act = menu.addAction(f.stem)
+            act.triggered.connect(lambda _=False, p=f: self._add_group_into(node.children, p))
+        btn = end_card.btn_group
+        menu.exec(btn.mapToGlobal(QPoint(0, btn.height() + 2)))
+
+    def _add_into_block(self, end_card: CondEndCard) -> None:
+        node = next((r.owner for r in self.rows
+                     if isinstance(r, _EndRow) and r.inner is end_card), None)
+        if node is None:
+            return
+        menu = self._build_add_menu(lambda t: self._add(t, node.children))
+        pos = end_card.mapToGlobal(QPoint(0, end_card.height()))
+        menu.exec(pos)
+
+    def _remove_node(self, node: Node) -> None:
+        parent = self._find(node)
+        if parent is None:
+            return
+        parent.remove(node)
+        node.card.deleteLater()
+        self._render()
+        self.rules_changed.emit()
+
+    def _move(self, card: RuleCard, delta: int) -> None:
+        node = self._node_of(card)
+        if node is None:
+            return
+        parent = self._find(node)
+        if parent is None:
+            return
+        i = parent.index(node)
+        j = i + delta
+        if not (0 <= j < len(parent)):
+            return
+        parent[i], parent[j] = parent[j], parent[i]
+        self._render()
+        self.rules_changed.emit()
 
     def clear_rules(self) -> None:
-        for card in list(self.cards):
-            self._remove_card(card)
+        for node in self._all_nodes():
+            node.card.deleteLater()
+        self.root = []
+        self._render()
+        self.rules_changed.emit()
 
-    def _sync_empty(self) -> None:
-        self.empty.setVisible(not self.cards)
-        self.lb_hint.setVisible(bool(self.cards))
+    def _all_nodes(self, nodes=None):
+        nodes = self.root if nodes is None else nodes
+        for n in nodes:
+            yield n
+            if n.is_cond:
+                yield from self._all_nodes(n.children)
 
+    # ---------------------------------------------------------- 对外接口
     def rules(self) -> list[Rule]:
-        return [c.rule for c in self.cards]
+        def build(nodes):
+            out = []
+            for n in nodes:
+                rule = n.card.rule
+                rule.children = build(n.children) if n.is_cond else []
+                out.append(rule)
+            return out
+        return build(self.root)
 
     def set_rules(self, rules: list[Rule]) -> None:
-        for card in list(self.cards):
-            self.vbox.removeWidget(card)
-            card.setParent(None)
-            card.deleteLater()
-        self.cards.clear()
-        for r in rules:
-            self._add_card(RuleCard(r))
-        self._sync_empty()
+        for node in self._all_nodes():
+            node.card.deleteLater()
+
+        self.root = [self._node_from_rule(r) for r in rules]
+        self._render()
         self.rules_changed.emit()
 
     # ---------------------------------------------------------- 拖动
     def start_drag(self, card: RuleCard) -> None:
-        self.drag_card = card
+        node = self._node_of(card)
+        if node is None:
+            return
+        self.drag_node = node
+        self._drag_rows = {i for i, r in enumerate(self.rows)
+                           if self._row_belongs(r, node)}
+
         drag = QDrag(self)
         mime = QMimeData()
         mime.setData(MIME_RULE, b"1")
@@ -570,50 +783,96 @@ class RulePanel(QWidget):
         if not pix.isNull():
             drag.setPixmap(pix.scaled(int(pix.width() * 0.6), int(pix.height() * 0.6),
                                       Qt.KeepAspectRatio, Qt.SmoothTransformation))
-            drag.setHotSpot(QPoint(0, 0))
-        card.setProperty("dragging", True)
-        card.setStyleSheet("QFrame#ruleCard{border:1px dashed #0b57d0;}")
         drag.exec(Qt.MoveAction)
-        card.setStyleSheet("")
-        card.setProperty("dragging", False)
         self.hide_drop_indicator()
-        self.drag_card = None
+        self.drag_node = None
+        self._drag_rows = set()
 
-    def _others(self) -> list[RuleCard]:
-        return [c for c in self.cards if c is not self.drag_card]
+    def _row_belongs(self, row: _Row, node: Node) -> bool:
+        if row.inner is node.card:
+            return True
+        if isinstance(row, _EndRow) and row.owner is node:
+            return True
+        if node.is_cond and isinstance(row.inner, RuleCard):
+            sub = self._node_of(row.inner)
+            return sub is not None and any(sub is d for d in self._descendants(node))
+        return False
+
+    def _descendants(self, node: Node):
+        for child in node.children or []:
+            yield child
+            if child.is_cond:
+                yield from self._descendants(child)
+
+    def _visible_rows(self) -> list[_Row]:
+        return [r for i, r in enumerate(self.rows) if i not in self._drag_rows]
 
     def drop_index(self, y: int) -> int:
         idx = 0
-        for c in self._others():
-            if y > c.geometry().center().y():
+        for row in self._visible_rows():
+            top = row.mapTo(self.holder, QPoint(0, 0)).y()
+            if y > top + row.height() / 2:
                 idx += 1
         return idx
 
     def show_drop_indicator(self, y: int) -> None:
-        others = self._others()
-        if not others:
+        vis = self._visible_rows()
+        if not vis:
             self.indicator.hide()
             return
         idx = self.drop_index(y)
-        if idx == 0:
-            line_y = others[0].geometry().top() - 4
+        if idx <= 0:
+            line_y = vis[0].mapTo(self.holder, QPoint(0, 0)).y() - 4
         else:
-            line_y = others[idx - 1].geometry().bottom() + 4
-        self.indicator.setGeometry(12, max(0, line_y), max(0, self.holder.width() - 24), 3)
+            r = vis[min(idx, len(vis)) - 1]
+            line_y = r.mapTo(self.holder, QPoint(0, 0)).y() + r.height() + 3
+        self.indicator.setGeometry(12, max(0, line_y),
+                                   max(0, self.holder.width() - 24), 3)
         self.indicator.show()
         self.indicator.raise_()
 
     def hide_drop_indicator(self) -> None:
         self.indicator.hide()
 
-    def reorder(self, card: RuleCard, index: int) -> None:
-        others = [c for c in self.cards if c is not card]
-        index = max(0, min(index, len(others)))
-        if card in self.cards and self.cards.index(card) == index:
-            return                      # 原地放下，不用动
-        others.insert(index, card)
-        self.cards = others
-        self._relayout()
+    def _target_for(self, pos: int):
+        """平面插入位置 -> (父列表, 下标)。"""
+        vis = self._visible_rows()
+        if pos >= len(vis):
+            return self.root, len(self.root)
+        row = vis[pos]
+        if isinstance(row, _EndRow):
+            return row.owner.children, len(row.owner.children)
+        parent = self._find(self._node_of(row.inner))
+        if parent is None:
+            return self.root, len(self.root)
+        node = self._node_of(row.inner)
+        return parent, parent.index(node)
+
+    def _is_inside(self, node: Node, target: list) -> bool:
+        if not node.is_cond:
+            return False
+        if target is node.children:
+            return True
+        return any(self._is_inside(d, target) for d in node.children)
+
+    def reorder(self, pos: int) -> None:
+        node = self.drag_node
+        if node is None:
+            return
+        target_list, index = self._target_for(pos)
+        if self._is_inside(node, target_list):
+            return
+        parent = self._find(node)
+        if parent is None:
+            return
+        old_i = parent.index(node)
+        if parent is target_list and old_i == index:
+            return
+        parent.pop(old_i)
+        if parent is target_list and index > old_i:
+            index -= 1
+        target_list.insert(min(index, len(target_list)), node)
+        self._render()
         self.rules_changed.emit()
 
     # ---------------------------------------------------------- 规则组
@@ -650,7 +909,7 @@ class RulePanel(QWidget):
         return out or "group"
 
     def _save_group(self) -> None:
-        if not self.cards:
+        if not self.root:
             QMessageBox.information(self, tr("提示"), tr("当前没有规则可保存。"))
             return
         d = PRESET_DIR()
@@ -712,3 +971,40 @@ class RulePanel(QWidget):
             self._load_preset(Path(path))
 
 
+class _DropArea(QWidget):
+    """卡片容器：接收拖动，画一条插入指示线。"""
+
+    def __init__(self, panel: RulePanel):
+        super().__init__()
+        self.panel = panel
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasFormat(MIME_RULE) and self.panel.drag_node is not None:
+            event.setDropAction(Qt.MoveAction)
+            event.accept()
+
+    def dragMoveEvent(self, event):
+        if not event.mimeData().hasFormat(MIME_RULE) or self.panel.drag_node is None:
+            return
+        pos = event.position().toPoint()
+        self.panel.show_drop_indicator(pos.y())
+        sb = self.panel.scroll.verticalScrollBar()
+        if pos.y() < 28:
+            sb.setValue(sb.value() - 14)
+        elif pos.y() > self.height() - 28:
+            sb.setValue(sb.value() + 14)
+        event.setDropAction(Qt.MoveAction)
+        event.accept()
+
+    def dragLeaveEvent(self, event):
+        self.panel.hide_drop_indicator()
+
+    def dropEvent(self, event):
+        if self.panel.drag_node is None or not event.mimeData().hasFormat(MIME_RULE):
+            return
+        pos = self.panel.drop_index(event.position().toPoint().y())
+        self.panel.hide_drop_indicator()
+        self.panel.reorder(pos)
+        event.setDropAction(Qt.MoveAction)
+        event.accept()

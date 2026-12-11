@@ -37,6 +37,23 @@ QFrame#ruleCard {
     border-radius: 6px;
 }
 QFrame#hr { border: none; border-top: 1px solid #eceff2; max-height: 1px; }
+QFrame#condCard {
+    background: #fffdf6;
+    border: 1px solid #e6d6b6;
+    border-radius: 6px;
+}
+QFrame#condEnd {
+    background: transparent;
+    border: none;
+    border-top: 1px dashed #ccd4dd;
+    border-bottom: 1px dashed #ccd4dd;
+}
+QFrame#condLine { background: #dbe1e8; border: none; }
+QToolButton#addInline {
+    border: none; background: transparent; color: #0b57d0; padding: 1px 5px;
+}
+QToolButton#addInline:hover { background: #e8eefb; border-radius: 3px; }
+QLabel#condEndLabel { color: #8b949e; }
 QFrame#dropLine { background: #0b57d0; border: none; border-radius: 1px; }
 QLabel#appTitle { font-size: 17px; font-weight: 700; }
 QLabel#linkLabel { color: #0b57d0; }

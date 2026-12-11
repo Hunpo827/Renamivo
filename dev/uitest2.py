@@ -52,26 +52,32 @@ win.open_dir(src)
 app.processEvents()
 
 # ---------- 1. 拖动排序
+from renamer.ui.rule_widgets import RuleCard
+
+def drag_to(panel, node, pos):
+    """模拟一次拖拽：设置被拖节点，再按落点插入。"""
+    panel.drag_node = node
+    panel._drag_rows = {i for i, r in enumerate(panel.rows)
+                        if panel._row_belongs(r, node)}
+    panel.reorder(pos)
+    panel.drag_node = None
+    panel._drag_rows = set()
+
 win.rule_panel.set_rules([Rule("add"), Rule("delete"), Rule("replace")])
 app.processEvents()
-order0 = [c.rule.type for c in win.rule_panel.cards]
-check("初始顺序", order0 == ["add", "delete", "replace"], order0)
-win.rule_panel.reorder(win.rule_panel.cards[2], 0)      # replace 拖到最前
-order1 = [c.rule.type for c in win.rule_panel.cards]
-check("拖到最前", order1 == ["replace", "add", "delete"], order1)
-from renamer.ui.rule_widgets import RuleCard
-visual = [win.rule_panel.vbox.itemAt(i).widget()
-          for i in range(win.rule_panel.vbox.count())]
-visual = [w.rule.type for w in visual if isinstance(w, RuleCard)]
-check("布局视觉顺序同步", visual == order1, visual)
-win.rule_panel.reorder(win.rule_panel.cards[0], 2)      # 再拖到末尾
-order2 = [c.rule.type for c in win.rule_panel.cards]
-check("拖到末尾", order2 == ["add", "delete", "replace"], order2)
-check("原地放下不报错", win.rule_panel.reorder(win.rule_panel.cards[1], 1) is None)
-win.rule_panel.reorder(win.rule_panel.cards[0], 99)
-check("越界索引被夹到末尾",
-      [c.rule.type for c in win.rule_panel.cards][-1] == "add",
-      [c.rule.type for c in win.rule_panel.cards])
+panel = win.rule_panel
+check("初始顺序", [r.type for r in panel.rules()] == ["add", "delete", "replace"])
+drag_to(panel, panel.root[2], 0)          # 第三条拖到最前
+check("拖到最前", [r.type for r in panel.rules()] == ["replace", "add", "delete"],
+      [r.type for r in panel.rules()])
+visual = [r.inner.rule.type for r in panel.rows if isinstance(r.inner, RuleCard)]
+check("视觉顺序同步", visual == [r.type for r in panel.rules()], visual)
+drag_to(panel, panel.root[0], 2)          # 再拖回末尾
+check("拖到末尾", [r.type for r in panel.rules()] == ["add", "delete", "replace"],
+      [r.type for r in panel.rules()])
+drag_to(panel, panel.root[0], 99)
+check("越界被夹到末尾", [r.type for r in panel.rules()][-1] == "add",
+      [r.type for r in panel.rules()])
 
 # ---------- 2. 失败路径 + 结果提示
 win.rule_panel.set_rules([Rule("add", params={"position": "prefix", "content": "x_"})])
@@ -105,7 +111,7 @@ app.processEvents()
 win2 = ctl.win
 check("切换后是新窗口", win2 is not win)
 check("英文窗口标题", win2.windowTitle() == "Renamivo", win2.windowTitle())
-check("规则被带过去", [c.rule.type for c in win2.rule_panel.cards] == ["convert"])
+check("规则被带过去", [r.type for r in win2.rule_panel.rules()] == ["convert"])
 check("语言设置已保存",
       QSettings('Renamivo', 'Renamivo').value("language") == "en")
 from PySide6.QtCore import Qt as _Qt
@@ -160,11 +166,11 @@ check("规则组已写入磁盘", gp.exists(), str(gp))
 names = [f.stem for f in win3.rule_panel._preset_files()]
 check("规则组列表里有它", "测试规则组" in names, names)
 win3.rule_panel.clear_rules()
-check("清空后没有规则", len(win3.rule_panel.cards) == 0)
+check("清空后没有规则", len(win3.rule_panel.rules()) == 0)
 win3.rule_panel._load_preset(gp)
 check("载入规则组恢复两条规则",
-      [c.rule.type for c in win3.rule_panel.cards] == ["add", "convert"],
-      [c.rule.type for c in win3.rule_panel.cards])
+      [r.type for r in win3.rule_panel.rules()] == ["add", "convert"],
+      [r.type for r in win3.rule_panel.rules()])
 win3.rule_panel._delete_group(gp)
 check("规则组已删除", not gp.exists())
 
@@ -176,8 +182,8 @@ check("关闭时保存了规则", isinstance(saved, list) and len(saved) == 1, s
 win4 = MainWindow()
 app.processEvents()
 check("新窗口自动恢复上次规则",
-      [c.rule.type for c in win4.rule_panel.cards] == ["replace"],
-      [c.rule.type for c in win4.rule_panel.cards])
+      [r.type for r in win4.rule_panel.rules()] == ["replace"],
+      [r.type for r in win4.rule_panel.rules()])
 win4.close()
 
 # ---------- 9.5 启动默认落在桌面

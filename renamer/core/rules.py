@@ -10,13 +10,29 @@ from typing import Any
 from ..i18n import join_list, tr
 from . import naming as N
 
-RULE_TYPES = ("add", "delete", "replace", "convert")
+RULE_TYPES = ("add", "delete", "replace", "convert", "if")
 
 RULE_LABELS = {
     "add": "添加",
     "delete": "删除",
     "replace": "替换",
     "convert": "转换",
+    "if": "条件",
+}
+
+CONDITION_LABELS = {
+    "contains": "包含",
+    "not_contains": "不包含",
+    "regex": "匹配正则",
+    "starts": "开头是",
+    "ends": "结尾是",
+    "ext_is": "扩展名是",
+}
+
+COND_SCOPE_LABELS = {
+    "full": "文件名",
+    "stem": "文件名（去扩展名）",
+    "ext": "扩展名",
 }
 
 RULE_DEFAULTS: dict[str, dict[str, Any]] = {
@@ -49,6 +65,12 @@ RULE_DEFAULTS: dict[str, dict[str, Any]] = {
         "ignore_case": False,
         "first_only": False,
     },
+    "if": {
+        "mode": "contains",
+        "scope": "full",
+        "value": "",
+        "ignore_case": True,
+    },
     "convert": {
         "scope": "stem",
         "case": "none",             # none / upper / lower / title / capitalize
@@ -80,6 +102,8 @@ class Rule:
     type: str
     enabled: bool = True
     params: dict[str, Any] = field(default_factory=dict)
+    # 只有 type == "if" 用得到：条件成立时依次执行的规则
+    children: list["Rule"] = field(default_factory=list)
 
     def __post_init__(self):
         base = dict(RULE_DEFAULTS.get(self.type, {}))
@@ -88,12 +112,16 @@ class Rule:
 
     # ---- 序列化（预设保存用）
     def to_dict(self) -> dict:
-        return {"type": self.type, "enabled": self.enabled, "params": dict(self.params)}
+        out = {"type": self.type, "enabled": self.enabled, "params": dict(self.params)}
+        if self.children:
+            out["children"] = [c.to_dict() for c in self.children]
+        return out
 
     @classmethod
     def from_dict(cls, d: dict) -> "Rule":
         return cls(type=d["type"], enabled=d.get("enabled", True),
-                   params=d.get("params", {}))
+                   params=d.get("params", {}),
+                   children=[cls.from_dict(c) for c in d.get("children", [])])
 
     def describe(self) -> str:
         p = self.params
@@ -121,6 +149,23 @@ class Rule:
             r = p["repl"] or tr("(空)")
             regex = tr("（正则）") if p["use_regex"] else ""
             return tr("{sc}中 {f} → {r}{regex}", sc=sc, f=f, r=r, regex=regex)
+
+        if self.type == "if":
+            mode = p.get("mode", "contains")
+            cond = tr(CONDITION_LABELS.get(mode, mode))
+            scope_key = "ext" if mode == "ext_is" else p.get("scope", "full")
+            scope = tr(COND_SCOPE_LABELS.get(scope_key, scope_key))
+            val = (p.get("value") or "").strip()
+            n = sum(1 for c in self.children if c.enabled)
+            if mode == "ext_is":
+                if not val:
+                    return tr("如果扩展名是「(未填条件)」，里面的 {n} 条规则不会执行", n=n)
+                return tr("如果扩展名是「{val}」，执行里面的 {n} 条规则", val=val, n=n)
+            if not val:
+                return tr("如果{scope}{cond}「(未填条件)」，里面的 {n} 条规则不会执行",
+                          scope=scope, cond=cond, n=n)
+            return tr("如果{scope}{cond}「{val}」，执行里面的 {n} 条规则",
+                      scope=scope, cond=cond, val=val, n=n)
 
         if self.type == "convert":
             bits = []
@@ -316,11 +361,75 @@ _APPLIERS = {
 }
 
 
+def _scope_text(scope: str, name: str) -> str:
+    """条件判断作用的片段。"""
+    if scope == "ext":
+        return N.split_name(name)[1]
+    if scope == "stem":
+        return N.split_name(name)[0]
+    return name
+
+
+def match_condition(params: dict, name: str) -> bool:
+    """条件判断。name 是「执行到这一步时」的文件名。
+
+    条件留空一律视为不命中——避免手滑把整批文件都改了。
+    """
+    value = (params.get("value") or "").strip()
+    mode = params.get("mode", "contains")
+    # 「扩展名是」永远只看扩展名，跟范围下拉无关，免得用户选了又莫名不生效
+    scope = "ext" if mode == "ext_is" else params.get("scope", "full")
+    target = _scope_text(scope, name)
+    ignore_case = bool(params.get("ignore_case", True))
+
+    if mode == "regex":
+        if not value:
+            return False
+        try:
+            return bool(re.search(value, target,
+                                  re.IGNORECASE if ignore_case else 0))
+        except re.error:
+            return False
+
+    if not value:
+        return False
+
+    if mode == "ext_is":
+        value = value.lstrip(".")
+        return target.casefold() == value.casefold()
+
+    hay = target.casefold() if ignore_case else target
+    needle = value.casefold() if ignore_case else value
+    if mode == "contains":
+        return needle in hay
+    if mode == "not_contains":
+        return needle not in hay
+    if mode == "starts":
+        return hay.startswith(needle)
+    if mode == "ends":
+        return hay.endswith(needle)
+    return False
+
+
+def count_rules(rules: list[Rule]) -> int:
+    """连条件块里的子规则一起数。"""
+    n = 0
+    for r in rules:
+        n += 1
+        n += count_rules(r.children) if r.children else 0
+    return n
+
+
 def apply_rules(rules: list[Rule], name: str, index: int, ctx: ApplyCtx) -> str:
     """按顺序应用所有启用的规则。index 是该文件在批次中的 0 基序号。"""
     out = name
     for rule in rules:
         if not rule.enabled:
+            continue
+        if rule.type == "if":
+            # 条件用「当前这一步」的名字判断，命中了才执行里面的规则
+            if match_condition(rule.params, out):
+                out = apply_rules(rule.children, out, index, ctx)
             continue
         fn = _APPLIERS.get(rule.type)
         if fn is None:
